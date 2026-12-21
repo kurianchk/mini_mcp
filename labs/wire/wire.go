@@ -134,19 +134,22 @@ func Decode(data []byte) (Message, error) {
 			err := json.Unmarshal(method,&message_body); if err!=nil{
 				return error_message, err
 			}
-			formatted_message.Method = method
-			id_raw,ok := message_body["id"]; if ok{
-				id, err = MakeID(id_raw);if err!=nil{
-					return error_message,err
-				}
-				formatted_message.ID = id
+			var method_string string
+			err = json.Unmarshal(method,&method_string); if err!=nil{
+				return error_message, err
 			}
-			
+			formatted_message.Method = method_string
+			id_raw,ok := message_body["id"]; if ok{
+				id, err := MakeID(id_raw);if err!=nil{
+					return error_message,err
+				}else{
+					formatted_message.ID = id
+				}
+			}
 			formatted_message.Params = message_body["params"]
 		}else{
 			// this is a response
 			formatted_message.Params = message_body["params"]
-			
 		}
 	}else{
 		return error_message , fmt.Errorf("jsonrpc not set properly ")
