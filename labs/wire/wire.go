@@ -114,10 +114,9 @@ func Encode(msg Message) ([]byte, error) {
 // Traps: encoding/json matches struct fields case-INsensitively, and decoding
 // null into most Go types looks the same as the field being absent.
 func Decode(data []byte) (Message, error) {
-	panic("TODO lab 1: Decode")
 	var message_body map[string]json.RawMessage
 	var error_message Message
-	var formatted_message Request
+	req := &Request{}
 	err:=json.Unmarshal(data,&message_body); if err!= nil{
 		return error_message, err
 	}
@@ -127,7 +126,7 @@ func Decode(data []byte) (Message, error) {
 			return error_message, err
 		}
 		if jsonrpc_formatted!="2.0"{
-			return error_message,fmt.Errorf(" jsonrpc not valid")
+			return error_message,fmt.Errorf("jsonrpc not valid")
 		}
 		method,ok := message_body["method"];if ok{
 			// this is a request 
@@ -138,23 +137,23 @@ func Decode(data []byte) (Message, error) {
 			err = json.Unmarshal(method,&method_string); if err!=nil{
 				return error_message, err
 			}
-			formatted_message.Method = method_string
+			req.Method = method_string
 			id_raw,ok := message_body["id"]; if ok{
 				id, err := MakeID(id_raw);if err!=nil{
 					return error_message,err
 				}else{
-					formatted_message.ID = id
+					req.ID = id
 				}
 			}
-			formatted_message.Params = message_body["params"]
+			req.Params = message_body["params"]
 		}else{
 			// this is a response
-			formatted_message.Params = message_body["params"]
+			req.Params = message_body["params"]
 		}
 	}else{
-		return error_message , fmt.Errorf("jsonrpc not set properly ")
+		return error_message , fmt.Errorf("jsonrpc not set properly")
 	}
-	return formatted_message,nil
+	return req,nil
 	
 }
 
