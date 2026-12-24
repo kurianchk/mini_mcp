@@ -5,11 +5,12 @@
 package wire
 
 import (
+	"bufio"
 	"encoding/json"
-	"strconv"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 )
 
 // Standard JSON-RPC error codes, plus the one MCP code the labs need.
@@ -80,17 +81,18 @@ func (e *Error) Error() string { return fmt.Sprintf("%s (code %d)", e.Message, e
 func MakeID(raw json.RawMessage) (ID, error) {
 	//panic("TODO lab 1: MakeID")
 	var id string
-	if len(raw) ==0{
+	if len(raw) == 0 {
 		return StringID(""), fmt.Errorf("id is empty")
 	}
-	if raw[0]=='"' && raw[len(raw)-1]=='"'{
-		err := json.Unmarshal([]byte(raw), &id);if err!=nil{
-			return ID{},err
+	if raw[0] == '"' && raw[len(raw)-1] == '"' {
+		err := json.Unmarshal([]byte(raw), &id)
+		if err != nil {
+			return ID{}, err
 		}
-		return StringID(string(id)),nil
+		return StringID(string(id)), nil
 	}
-	num_id,err := strconv.ParseInt(string(raw),10,64)
-	if err!=nil{
+	num_id, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil {
 		return ID{}, err
 	}
 	return IntID(num_id), nil
@@ -99,7 +101,64 @@ func MakeID(raw json.RawMessage) (ID, error) {
 // Encode returns msg as one line of JSON without the trailing newline.
 // It always writes "jsonrpc":"2.0", and omits "id" for notifications.
 func Encode(msg Message) ([]byte, error) {
-	panic("TODO lab 1: Encode")
+	//	panic("TODO lab 1: Encode")
+
+	type wireRequest struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      any             `json:"id,omitempty"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params,omitempty"`
+	}
+
+	type wireResponse struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      any             `json:"id,omitempty"`
+		Result  json.RawMessage `json:"result,omitempty"`
+		Error   *Error          `json:"error,omitempty"`
+	}
+
+	switch message_resolved := msg.(type) {
+	case *Request:
+		var req = wireRequest{}
+		req.JSONRPC = "2.0"
+		req.ID = message_resolved.ID.v
+		req.Method = message_resolved.Method
+		if message_resolved.Params != nil {
+			req.Params = message_resolved.Params
+		}
+
+		msg_bytes, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		return msg_bytes, nil
+	case *Response:
+		var resp = wireResponse{}
+		resp.JSONRPC = "2.0"
+		resp.ID = message_resolved.ID.v
+		if message_resolved.Result == nil && message_resolved.Error == nil {
+			return nil, fmt.Errorf("Both result and error are missing")
+		}
+		if message_resolved.Result != nil && message_resolved.Error != nil {
+			return nil, fmt.Errorf("Both result and error are non empty")
+		}
+		if message_resolved.Result != nil {
+			resp.Result = message_resolved.Result
+		}
+		if message_resolved.Error != nil {
+			resp.Error = message_resolved.Error
+		}
+
+		msg_bytes, err := json.Marshal(resp)
+		if err != nil {
+			return nil, err
+		}
+		return msg_bytes, nil
+	default:
+		return nil, fmt.Errorf("Wire cannot decode type %T", message_resolved)
+
+	}
+
 }
 
 // Decode parses one message.
@@ -117,54 +176,98 @@ func Decode(data []byte) (Message, error) {
 	var message_body map[string]json.RawMessage
 	var error_message Message
 	req := &Request{}
-	err:=json.Unmarshal(data,&message_body); if err!= nil{
+	err := json.Unmarshal(data, &message_body)
+	if err != nil {
 		return error_message, err
 	}
-	jsonrpc,ok:=message_body["jsonrpc"]; if ok {
+	jsonrpc, ok := message_body["jsonrpc"]
+	if ok {
 		var jsonrpc_formatted string
-		err = json.Unmarshal(jsonrpc,&jsonrpc_formatted);if err!=nil{
+		err = json.Unmarshal(jsonrpc, &jsonrpc_formatted)
+		if err != nil {
 			return error_message, err
 		}
-		if jsonrpc_formatted!="2.0"{
-			return error_message,fmt.Errorf("jsonrpc not valid")
+		if jsonrpc_formatted != "2.0" {
+			return error_message, fmt.Errorf("jsonrpc not valid")
 		}
-		method,ok := message_body["method"];if ok{
-			// this is a request 
-			err := json.Unmarshal(method,&message_body); if err!=nil{
+		method, ok := message_body["method"]
+		if ok {
+			// this is a request
+			var method_string string
+			err = json.Unmarshal(method, &method_string)
+			if err != nil {
 				return error_message, err
 			}
-			var method_string string
-			err = json.Unmarshal(method,&method_string); if err!=nil{
-				return error_message, err
+			if method == "" {
+				return error_message, fmt.Errorf(" method is empty")
 			}
 			req.Method = method_string
-			id_raw,ok := message_body["id"]; if ok{
-				id, err := MakeID(id_raw);if err!=nil{
-					return error_message,err
-				}else{
+			id_raw, ok := message_body["id"]
+			if ok {
+				id, err := MakeID(id_raw)
+				if err != nil {
+					return error_message, err
+				} else {
 					req.ID = id
 				}
 			}
 			req.Params = message_body["params"]
-		}else{
+			return req, nil
+		} else {
 			// this is a response
-			req.Params = message_body["params"]
+			resp := &Response{}
+			id_raw, ok := message_body["id"]
+			if ok {
+				id, err := MakeID(id_raw)
+				if err != nil {
+					return error_message, err
+				} else {
+					resp.ID = id
+				}
+			} else {
+				return error_message, fmt.Errorf("ID not present in response")
+			}
+
+			result, ok := message_body["result"]
+			err_val, is_err := message_body["error"]
+			if ok || is_err {
+				if is_err {
+					var error_formatted Error
+					err := json.Unmarshal(err_val, &error_formatted)
+					if err != nil {
+						return error_message, err
+					}
+					resp.Error = &error_formatted
+				}
+				if ok {
+					resp.Result = result
+				}
+				if is_err && ok {
+					return error_message, fmt.Errorf("Both error and result are present in response")
+				}
+				return resp, nil
+			} else {
+				return error_message, fmt.Errorf("Response has neither result nor error")
+			}
 		}
-	}else{
-		return error_message , fmt.Errorf("jsonrpc not set properly")
+	} else {
+		return error_message, fmt.Errorf("jsonrpc not set properly")
 	}
-	return req,nil
-	
+
 }
 
 // Reader reads newline-delimited messages.
 type Reader struct {
 	// Add your fields.
+	s   *bufio.Scanner
+	max int
 }
 
 // NewReader returns a Reader that rejects lines longer than max bytes.
 func NewReader(r io.Reader, max int) *Reader {
-	panic("TODO lab 1: NewReader")
+	//panic("TODO lab 1: NewReader")
+	s := bufio.NewScanner(r)
+	s.Buffer(nil, max+2)
 }
 
 // Read returns the next message, skipping blank lines. It returns io.EOF at a
