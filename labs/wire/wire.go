@@ -6,6 +6,7 @@ package wire
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -198,7 +199,7 @@ func Decode(data []byte) (Message, error) {
 			if err != nil {
 				return error_message, err
 			}
-			if method == "" {
+			if method_string == "" {
 				return error_message, fmt.Errorf(" method is empty")
 			}
 			req.Method = method_string
@@ -268,13 +269,33 @@ func NewReader(r io.Reader, max int) *Reader {
 	//panic("TODO lab 1: NewReader")
 	s := bufio.NewScanner(r)
 	s.Buffer(nil, max+2)
+	return &Reader{s: s, max: max}
 }
 
 // Read returns the next message, skipping blank lines. It returns io.EOF at a
 // clean end of input, and an error wrapping ErrFrameTooLarge if a line is
 // longer than the limit. It must not buffer an unbounded line to find that out.
 func (r *Reader) Read() (Message, error) {
-	panic("TODO lab 1: Reader.Read")
+	for r.s.Scan() {
+		line := r.s.Bytes()
+		if len(line) > r.max {
+			return nil, ErrFrameTooLarge
+
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		return Decode(line)
+	}
+	if r.s.Err() != nil {
+		if r.s.Err() == bufio.ErrTooLong {
+			return nil, ErrFrameTooLarge
+		} else {
+			return nil, r.s.Err()
+		}
+
+	}
+	return nil, io.EOF
 }
 
 // Writer writes newline-delimited messages. It is safe for concurrent use.
