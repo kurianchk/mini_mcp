@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"sync"
 )
 
 // Standard JSON-RPC error codes, plus the one MCP code the labs need.
@@ -83,7 +84,7 @@ func MakeID(raw json.RawMessage) (ID, error) {
 	//panic("TODO lab 1: MakeID")
 	var id string
 	if len(raw) == 0 {
-		return StringID(""), fmt.Errorf("id is empty")
+		return ID{}, fmt.Errorf("id is empty")
 	}
 	if raw[0] == '"' && raw[len(raw)-1] == '"' {
 		err := json.Unmarshal([]byte(raw), &id)
@@ -136,6 +137,10 @@ func Encode(msg Message) ([]byte, error) {
 	case *Response:
 		var resp = wireResponse{}
 		resp.JSONRPC = "2.0"
+		if !message_resolved.ID.IsValid() {
+			return nil, fmt.Errorf("invalid id in response")
+		}
+
 		resp.ID = message_resolved.ID.v
 		if message_resolved.Result == nil && message_resolved.Error == nil {
 			return nil, fmt.Errorf("Both result and error are missing")
@@ -233,6 +238,9 @@ func Decode(data []byte) (Message, error) {
 			err_val, is_err := message_body["error"]
 			if ok || is_err {
 				if is_err {
+					if string(err_val) == "null" {
+						return error_message, fmt.Errorf("error is null")
+					}
 					var error_formatted Error
 					err := json.Unmarshal(err_val, &error_formatted)
 					if err != nil {
@@ -301,14 +309,27 @@ func (r *Reader) Read() (Message, error) {
 // Writer writes newline-delimited messages. It is safe for concurrent use.
 type Writer struct {
 	// Add your fields.
+	mu sync.Mutex
+	w  io.Writer
 }
 
 func NewWriter(w io.Writer) *Writer {
-	panic("TODO lab 1: NewWriter")
+	return &Writer{w: w}
 }
 
 // Write encodes msg and emits it, with its newline, in ONE call to the
 // underlying writer.
 func (w *Writer) Write(msg Message) error {
-	panic("TODO lab 1: Writer.Write")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	bytes, err := Encode(msg)
+	if err != nil {
+		return err
+	}
+	bytes = append(bytes, '\n')
+	_, err = w.w.Write(bytes)
+	if err != nil {
+		return err
+	}
+	return nil
 }
