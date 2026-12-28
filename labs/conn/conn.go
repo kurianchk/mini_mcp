@@ -6,7 +6,9 @@ package conn
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"sync"
 
 	"minimcp/wire"
 )
@@ -43,12 +45,65 @@ type Handler func(ctx context.Context, req *wire.Request) (any, error)
 //     handler is blocking it. It is not passed to the Handler.
 type Conn struct {
 	// Add your fields. Think first about which state needs the lock.
+	stream  Stream
+	handler Handler
+	mu      sync.Mutex
+	nextID  int64
+	pending map[wire.ID]chan *wire.Response
 }
 
 // New starts serving s. h may be nil if no requests are expected, in which
 // case calls are answered with CodeMethodNotFound.
 func New(s Stream, h Handler) *Conn {
-	panic("TODO lab 2: New")
+	pending := make(map[wire.ID]chan *wire.Response, 1)
+	c := &Conn{stream: s, handler: h, pending: pending}
+	go c.readLoop()
+	return c
+}
+func (c *Conn) readLoop() {
+	for {
+		msg, err := c.stream.Read()
+		if err != nil {
+			return
+		}
+		switch m := msg.(type) {
+		case *wire.Request:
+			if m.IsCall() {
+				go c.handleCall(m)
+			}
+
+		case *wire.Response:
+			c.mu.Lock()
+			channel, ok := c.pending[m.ID]
+			c.mu.Unlock()
+			if ok && channel != nil {
+				channel <- m
+			}
+
+		}
+	}
+}
+func (c *Conn) handleCall(req *wire.Request) {
+	resp := &wire.Response{ID: req.ID}
+	if c.handler == nil {
+		resp.Error = &wire.Error{Code: wire.CodeMethodNotFound, Message: "Method not found"}
+		c.stream.Write(resp)
+		return
+	}
+	value, err := c.handler(context.Background(), req)
+	if err == nil {
+		resp.Result, err = json.Marshal(value)
+	}
+	if err != nil {
+		var werr *wire.Error
+		if errors.As(err, &werr) {
+			resp.Error = werr
+		} else {
+			resp.Error = &wire.Error{Code: wire.CodeInternalError, Message: err.Error()}
+		}
+		resp.Result = nil
+	}
+	c.stream.Write(resp)
 }
 
 // Call sends a request and waits for its response, which it unmarshals into
@@ -59,7 +114,43 @@ func New(s Stream, h Handler) *Conn {
 //
 // If the connection breaks, Call returns an error wrapping ErrClosed.
 func (c *Conn) Call(ctx context.Context, method string, params, result any) error {
-	panic("TODO lab 2: Call")
+	var data json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		data = b
+
+	}
+
+	ch := make(chan *wire.Response, 1)
+	c.mu.Lock()
+	c.nextID++
+	id := wire.IntID(c.nextID)
+	c.pending[id] = ch
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
+	err := c.stream.Write(&wire.Request{ID: id, Method: method, Params: data})
+	if err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case resp := <-ch:
+		if resp.Error != nil {
+			return resp.Error
+		}
+		if result == nil {
+			return nil
+		}
+		return json.Unmarshal(resp.Result, result)
+	}
 }
 
 // Notify sends a notification.
@@ -70,7 +161,7 @@ func (c *Conn) Notify(ctx context.Context, method string, params any) error {
 // Close closes the stream, fails pending calls and cancels running handlers.
 // It may be called more than once.
 func (c *Conn) Close() error {
-	panic("TODO lab 2: Close")
+	return c.stream.Close()
 }
 
 // Error mapping for responses to calls:
