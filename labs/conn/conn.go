@@ -50,6 +50,9 @@ type Conn struct {
 	mu      sync.Mutex
 	nextID  int64
 	pending map[wire.ID]chan *wire.Response
+	queue   []*wire.Request
+	wake    chan struct{}
+	done    chan struct{}
 }
 
 // New starts serving s. h may be nil if no requests are expected, in which
@@ -59,6 +62,41 @@ func New(s Stream, h Handler) *Conn {
 	c := &Conn{stream: s, handler: h, pending: pending}
 	go c.readLoop()
 	return c
+}
+func (c *Conn) enqueue(req *wire.Request) {
+	c.mu.Lock()
+	c.queue = append(c.queue, req)
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+func (c *Conn) next() *wire.Request {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.queue) == 0 {
+		return nil
+	}
+	req := c.queue[0]
+	c.queue = c.queue[1:]
+	return req
+
+}
+func (c *Conn) dispatchLoop() {
+	for {
+		req := c.next()
+		if req != nil {
+			go c.handleCall(req)
+		} else {
+			select {
+			case _ = <-c.wake:
+				continue
+			case _ = <-c.done:
+				return
+			}
+		}
+	}
 }
 func (c *Conn) readLoop() {
 	for {
@@ -155,7 +193,16 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 
 // Notify sends a notification.
 func (c *Conn) Notify(ctx context.Context, method string, params any) error {
-	panic("TODO lab 2: Notify")
+	var data json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+
+		}
+		data = b
+	}
+	return c.stream.Write(&wire.Request{Method: method, Params: data})
 }
 
 // Close closes the stream, fails pending calls and cancels running handlers.
