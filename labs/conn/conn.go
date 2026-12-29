@@ -80,7 +80,7 @@ func (c *Conn) enqueue(req *wire.Request) {
 	ctx := c.ctx
 	c.mu.Lock()
 	if req.IsCall() {
-		if _, exists := c.running[req.requestID]; exists {
+		if _, exists := c.running[req.ID]; exists {
 			c.mu.Unlock()
 			return
 		}
