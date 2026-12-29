@@ -5,12 +5,16 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"minimcp/wire"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Schema is the subset of JSON Schema that the labs use.
@@ -181,10 +185,16 @@ type Result struct {
 	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
 	IsError           bool            `json:"isError,omitempty"`
 }
+type entry struct {
+	tool Tool
+	call func(ctx context.Context, args json.RawMessage) (*Result, error)
+}
 
 // Registry holds tools. It is safe for concurrent use.
 type Registry struct {
 	// Add your fields. How do you store handlers whose types all differ?
+	mu    sync.Mutex
+	tools map[string]entry
 }
 
 // Add registers a typed handler. It returns an error if the schema of In or
@@ -194,13 +204,71 @@ type Registry struct {
 // parameters of their own. The official AddTool has this shape for the same
 // reason.
 func Add[In, Out any](r *Registry, t Tool, h func(context.Context, In) (Out, error)) error {
-	panic("TODO lab 3: Add")
+	in, err := SchemaFor[In]()
+	if err != nil {
+		return fmt.Errorf("tool %q input: %w", t.Name, err)
+	}
+	if in.Type != "object" {
+		return fmt.Errorf("tool %q type must be object got %s", t.Name, in.Type)
+	}
+	t.InputSchema = in
+	out, err := SchemaFor[Out]()
+	if err != nil {
+		return fmt.Errorf("tool %q output: %w", t.Name, err)
+	}
+	t.OutputSchema = out
+	call := func(ctx context.Context, args json.RawMessage) (*Result, error) {
+		if len(args) == 0 || string(args) == "null" {
+			args = json.RawMessage("{}")
+		}
+		dec := json.NewDecoder(bytes.NewReader(args))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return toolError(err), nil
+		}
+		if err := in.Validate(v); err != nil {
+			return toolError(err), nil
+		}
+		var input In
+		if err := json.Unmarshal(args, &input); err != nil {
+			return toolError(err), nil
+		}
+		output, err := h(ctx, input)
+		if err != nil {
+			var werr *wire.Error
+			if errors.As(err, &werr) {
+				return nil, werr
+			}
+			return toolError(err), nil
+		}
+		data, err := json.Marshal(output)
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Content: []Text{{Type: "text", Text: string(data)}}, StructuredContent: data}, nil
+
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tools == nil {
+		r.tools = make(map[string]entry)
+	}
+	r.tools[t.Name] = entry{tool: t, call: call}
+	return nil
 }
 
 // List returns the tools sorted by name. The spec asks for a stable order so
 // that clients and LLM prompt caches can reuse the list.
 func (r *Registry) List() []Tool {
-	panic("TODO lab 3: List")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := make([]Tool, 0, len(r.tools))
+	for _, e := range r.tools {
+		list = append(list, e.tool)
+	}
+	slices.SortFunc(list, func(a, b Tool) int { return strings.Compare(a.Name, b.Name) })
+	return list
 }
 
 // Call runs a tool. There are two kinds of failure, and they must not be mixed:
@@ -214,5 +282,14 @@ func (r *Registry) List() []Tool {
 // Absent or null args mean {}. On success StructuredContent holds the output
 // and Content holds the same JSON as text, for clients that predate it.
 func (r *Registry) Call(ctx context.Context, name string, args json.RawMessage) (*Result, error) {
-	panic("TODO lab 3: Call")
+	r.mu.Lock()
+	e, ok := r.tools[name]
+	r.mu.Unlock()
+	if !ok {
+		return nil, &wire.Error{Code: wire.CodeInvalidParams, Message: fmt.Sprintf("unkonw tool %q", name)}
+	}
+	return e.call(ctx, args)
+}
+func toolError(err error) *Result {
+	return &Result{Content: []Text{{Type: "text", Text: err.Error()}}, IsError: true}
 }

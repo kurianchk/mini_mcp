@@ -284,6 +284,9 @@ func (c *Conn) Notify(ctx context.Context, method string, params any) error {
 func (c *Conn) Close() error {
 	return c.stream.Close()
 }
+func (c *Conn) Done() <-chan struct{} {
+	return c.done
+}
 
 // Error mapping for responses to calls:
 //
