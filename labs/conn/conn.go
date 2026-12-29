@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 
 	"minimcp/wire"
@@ -50,44 +51,74 @@ type Conn struct {
 	mu      sync.Mutex
 	nextID  int64
 	pending map[wire.ID]chan *wire.Response
-	queue   []*wire.Request
+	running map[wire.ID]context.CancelFunc
+	cancel  context.CancelFunc
+	ctx     context.Context
+	queue   []incoming
 	wake    chan struct{}
 	done    chan struct{}
+}
+type incoming struct {
+	req *wire.Request
+	ctx context.Context
 }
 
 // New starts serving s. h may be nil if no requests are expected, in which
 // case calls are answered with CodeMethodNotFound.
 func New(s Stream, h Handler) *Conn {
 	pending := make(map[wire.ID]chan *wire.Response, 1)
-	c := &Conn{stream: s, handler: h, pending: pending}
+	wake := make(chan struct{}, 1)
+	done := make(chan struct{})
+	running := make(map[wire.ID]context.CancelFunc)
+	c := &Conn{stream: s, handler: h, pending: pending, wake: wake, done: done, running: running}
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	go c.readLoop()
+	go c.dispatchLoop()
 	return c
 }
 func (c *Conn) enqueue(req *wire.Request) {
+	ctx := c.ctx
 	c.mu.Lock()
-	c.queue = append(c.queue, req)
+	if req.IsCall() {
+		if _, exists := c.running[req.requestID]; exists {
+			c.mu.Unlock()
+			return
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		c.running[req.ID] = cancel
+	}
+	c.queue = append(c.queue, incoming{req: req, ctx: ctx})
 	c.mu.Unlock()
 	select {
 	case c.wake <- struct{}{}:
 	default:
 	}
 }
-func (c *Conn) next() *wire.Request {
+
+func (c *Conn) next() (incoming, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.queue) == 0 {
-		return nil
+		return incoming{}, false
 	}
 	req := c.queue[0]
 	c.queue = c.queue[1:]
-	return req
-
+	return req, true
 }
+
 func (c *Conn) dispatchLoop() {
 	for {
-		req := c.next()
-		if req != nil {
-			go c.handleCall(req)
+		in, ok := c.next()
+		if ok {
+
+			if in.req.IsCall() {
+				go c.handleCall(in.ctx, in.req)
+			} else {
+				if c.handler != nil {
+					c.handler(in.ctx, in.req)
+				}
+			}
 		} else {
 			select {
 			case _ = <-c.wake:
@@ -99,6 +130,8 @@ func (c *Conn) dispatchLoop() {
 	}
 }
 func (c *Conn) readLoop() {
+	defer close(c.done)
+	defer c.cancel()
 	for {
 		msg, err := c.stream.Read()
 		if err != nil {
@@ -106,8 +139,11 @@ func (c *Conn) readLoop() {
 		}
 		switch m := msg.(type) {
 		case *wire.Request:
-			if m.IsCall() {
-				go c.handleCall(m)
+			if m.Method == MethodCancelled {
+				c.cancelRunning(m)
+			} else {
+
+				c.enqueue(m)
 			}
 
 		case *wire.Response:
@@ -121,14 +157,49 @@ func (c *Conn) readLoop() {
 		}
 	}
 }
-func (c *Conn) handleCall(req *wire.Request) {
+
+func (c *Conn) cancelRunning(wr *wire.Request) {
+	type req struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	var wreq req
+	err := json.Unmarshal(wr.Params, &wreq)
+	if err != nil {
+		_ = err
+		return
+	}
+	req_id, err := wire.MakeID(wreq.RequestID)
+	if err != nil {
+		_ = err
+		return
+	}
+	c.mu.Lock()
+	cancel, ok := c.running[req_id]
+	c.mu.Unlock()
+	if ok {
+		cancel()
+	}
+}
+
+func (c *Conn) handleCall(ctx context.Context, req *wire.Request) {
+	defer func() {
+		c.mu.Lock()
+		cancel := c.running[req.ID]
+		delete(c.running, req.ID)
+		c.mu.Unlock()
+		cancel()
+	}()
 	resp := &wire.Response{ID: req.ID}
 	if c.handler == nil {
 		resp.Error = &wire.Error{Code: wire.CodeMethodNotFound, Message: "Method not found"}
 		c.stream.Write(resp)
 		return
 	}
-	value, err := c.handler(context.Background(), req)
+
+	value, err := c.handler(ctx, req)
+	if ctx.Err() != nil {
+		return
+	}
 	if err == nil {
 		resp.Result, err = json.Marshal(value)
 	}
@@ -175,11 +246,14 @@ func (c *Conn) Call(ctx context.Context, method string, params, result any) erro
 	}()
 	err := c.stream.Write(&wire.Request{ID: id, Method: method, Params: data})
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrClosed, err)
 	}
 	select {
 	case <-ctx.Done():
+		go c.Notify(context.Background(), MethodCancelled, map[string]any{"requestId": id.Raw()})
 		return ctx.Err()
+	case <-c.done:
+		return ErrClosed
 	case resp := <-ch:
 		if resp.Error != nil {
 			return resp.Error
