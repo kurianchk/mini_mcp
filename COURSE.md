@@ -32,6 +32,7 @@ You pass a module when its gate is green **and** you can answer its questions wi
 | 4 | Protocol layer | Your server passes the checks below | Stop 4 |
 | 5 | Multi round-trip requests | A tool asks for confirmation and resumes, and a tampered state is rejected | Stop 5 |
 | 6 | Capstone: interop and a contribution | The official client drives your server | Stop 6 |
+| 7 | `stdiocheck`: a tester for stdio servers | `go test -race ./cmd/stdiocheck` | Stop 1, again |
 
 Suggested pace: two weeks at about two focused hours a day. Adjust it after lab 1, once you know your real speed.
 
@@ -60,6 +61,32 @@ Write a `delete_file` tool that needs confirmation.
 2. Force the client onto the legacy protocol with `ClientSessionOptions.ProtocolVersion`. Add `initialize` support until that passes too.
 3. Write a custom `mcp.Transport` for the official SDK over a Unix socket.
 4. Pick an open issue in the SDK, reproduce it with a failing test, and explain the cause. Send a pull request if you want to.
+
+### Module 7: stdiocheck
+
+A command that sends bad messages to any MCP server on stdio and reports whether it survives. It needs only modules 1 to 3, so you can do it before module 4.
+
+```bash
+go run ./cmd/stdiocheck -- ./my-server --its-args
+```
+
+The test messages in `messages.go` are given. Implement the functions that panic with `TODO`, in this order:
+
+| Step | File | Test |
+|---|---|---|
+| 1. Read a server's replies | `check.go`: `parseReply` | `go test -race -run TestParseReply ./cmd/stdiocheck` |
+| 2. Run a server you don't trust | `process.go` | `go test -race -run TestProcess ./cmd/stdiocheck` |
+| 3. Reach a verdict | `check.go`: `check` | `go test -race -run TestCheck ./cmd/stdiocheck` |
+| 4. Build the command | `main.go`: `run` | `go test -race -run TestRun ./cmd/stdiocheck` |
+
+Then point it at your own server: save the example from the [README](README.md), build it with `go build -o greet ./cmd/greet`, and run `stdiocheck` on it. Predict each verdict first, then fix what dies.
+
+"Died" means fragile, not wrong. The spec forbids clients from sending invalid messages, and its stdio page has no rule that servers must survive them. Keep that in mind when you report a bug to someone else.
+
+Questions
+1. Your server exits with status 0 when it dies. Why, and who does that mislead?
+2. After a truncated line, a server that reads newline-delimited lines can recover, but one that uses a streaming `json.Decoder` can't. Why?
+3. Which bad messages can a server answer with the request's ID, and which can it not?
 
 ## Setup
 
